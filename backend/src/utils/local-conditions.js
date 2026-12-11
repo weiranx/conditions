@@ -54,13 +54,13 @@ const categorizePm25 = (pm25) => {
 /**
  * Reduce a CO-OPS hi/lo prediction list to the next high and next low after
  * `nowMs`, plus the inferred current direction.
- * Predictions: [{ t: "YYYY-MM-DD HH:mm", v: "5.23", type: "H"|"L" }]
+ * Predictions: [{ t: "YYYY-MM-DD HH:mm" (UTC), v: "5.23", type: "H"|"L" }]
  */
 const summarizeTides = (predictions, nowMs = Date.now()) => {
   const rows = (Array.isArray(predictions) ? predictions : [])
     .map((p) => {
-      // CO-OPS times are local station time without a zone; treat as local.
-      const ms = Date.parse(String(p?.t || '').replace(' ', 'T'));
+      // CO-OPS returns GMT predictions without a zone suffix.
+      const ms = Date.parse(`${String(p?.t || '').replace(' ', 'T')}Z`);
       return {
         ms,
         timeIso: Number.isFinite(ms) ? new Date(ms).toISOString() : null,

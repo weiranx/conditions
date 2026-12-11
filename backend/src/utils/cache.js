@@ -118,6 +118,7 @@ function createCache({ name, ttlMs, staleTtlMs = 0, maxEntries = 500 }) {
   }
 
   function del(key) {
+    inflight.delete(key);
     return store.delete(key);
   }
 

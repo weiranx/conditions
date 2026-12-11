@@ -72,6 +72,73 @@ describe('local conditions request-path wait', () => {
     release();
   });
 
+  test('a later read includes newly settled sources while others are still pending', async () => {
+    let releaseWildfire;
+    const wildfireGate = new Promise((resolve) => { releaseWildfire = resolve; });
+    let releaseTides;
+    const tideGate = new Promise((resolve) => { releaseTides = resolve; });
+    const fetchWithTimeout = (url) => {
+      if (url.includes('WFIGS_Interagency_Perimeters_Current')) return wildfireGate;
+      if (url.includes('tidesandcurrents')) return tideGate;
+      return Promise.resolve(notFound());
+    };
+    const { fetchLocalConditions, latestLocalConditions } = createLocalConditionsService({
+      fetchWithTimeout,
+      haversineKm: () => 0,
+    });
+    const args = request({ waitMs: 20 });
+    try {
+      const partial = await fetchLocalConditions(args);
+      expect(partial.wildfire.pending).toBe(true);
+      releaseWildfire({ ok: true, json: async () => ({ features: [] }) });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const latest = latestLocalConditions(args, partial);
+      expect(latest.wildfire).toMatchObject({ available: true, incidents: [] });
+      expect(latest.tides.pending).toBe(true);
+      expect(partial.wildfire.pending).toBe(true);
+    } finally {
+      releaseWildfire(notFound());
+      releaseTides(notFound());
+    }
+  });
+
+  test.each([100, Infinity])('one caller aborting leaves the shared work available to another (waitMs=%s)', async (waitMs) => {
+    const first = new AbortController();
+    const second = new AbortController();
+    let release;
+    const tideGate = new Promise((resolve) => { release = resolve; });
+    const fetchWithTimeout = jest.fn(async (url, { signal }) => {
+      if (url.includes('stations.json?type=tidepredictions')) {
+        await tideGate;
+        signal.throwIfAborted();
+      }
+      return url.includes('air-quality-api.open-meteo.com') ? smokeResponse() : notFound();
+    });
+    const { fetchLocalConditions } = createLocalConditionsService({ fetchWithTimeout, haversineKm: () => 0 });
+    let firstOutcome;
+    fetchLocalConditions(request({ fetchOptions: { signal: first.signal }, waitMs }))
+      .then((value) => { firstOutcome = value; }, (error) => { firstOutcome = error; });
+    const secondReport = fetchLocalConditions(request({ fetchOptions: { signal: second.signal }, waitMs }))
+      .catch((error) => error);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const reason = new Error('First client disconnected');
+    first.abort(reason);
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(firstOutcome).toBe(reason);
+    } finally {
+      release();
+    }
+
+    const result = await secondReport;
+    expect(result.tides).toEqual({ available: false });
+    expect(result.smoke).toEqual(expect.objectContaining({ available: true }));
+    expect(fetchWithTimeout.mock.calls.filter(([url]) => url.includes('type=tidepredictions'))).toHaveLength(1);
+    expect(await fetchLocalConditions(request())).toEqual(result);
+  });
+
   test('a fast fetch returns the whole answer with nothing marked pending', async () => {
     const fetchWithTimeout = jest.fn(async (url) => (url.includes('air-quality-api.open-meteo.com') ? smokeResponse() : notFound()));
     const { fetchLocalConditions } = createLocalConditionsService({ fetchWithTimeout, haversineKm: () => 0, requestTimeoutMs: 100 });
@@ -82,4 +149,35 @@ describe('local conditions request-path wait', () => {
       expect(result[name]?.pending).toBeUndefined();
     }
   });
+});
+
+test('the NOAA request and upcoming tide timestamps both use UTC', async () => {
+  jest.useFakeTimers({ now: new Date('2026-07-10T16:00:00Z') });
+  try {
+    const fetchWithTimeout = jest.fn(async (url) => ({
+      ok: true,
+      json: async () => url.includes('stations.json')
+        ? { stations: [{ id: '9414290', name: 'San Francisco', lat: 37.8, lng: -122.4 }] }
+        : { predictions: [
+          { t: '2026-07-10 11:00', v: '1', type: 'L' },
+          { t: '2026-07-10 17:00', v: '5', type: 'H' },
+          { t: '2026-07-10 23:00', v: '2', type: 'L' },
+        ] },
+    }));
+    const { fetchTides } = createLocalConditionsService({ fetchWithTimeout, haversineKm: () => 0 });
+
+    const result = await fetchTides(request());
+
+    const predictionUrl = new URL(fetchWithTimeout.mock.calls[1][0]);
+    expect(predictionUrl.searchParams.get('time_zone')).toBe('gmt');
+    expect(predictionUrl.searchParams.get('begin_date')).toBe('20260710 07:00');
+    expect(result).toMatchObject({
+      available: true,
+      direction: 'rising',
+      nextHigh: { timeIso: '2026-07-10T17:00:00.000Z' },
+      nextLow: { timeIso: '2026-07-10T23:00:00.000Z' },
+    });
+  } finally {
+    jest.useRealTimers();
+  }
 });

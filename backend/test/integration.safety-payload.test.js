@@ -31,6 +31,20 @@ jest.mock('../src/utils/avalanche-ai-relevance', () => {
   };
 });
 
+jest.mock('../src/utils/local-conditions-fetch', () => {
+  const actual = jest.requireActual('../src/utils/local-conditions-fetch');
+  const mockFetchLocalConditions = jest.fn();
+  return {
+    ...actual,
+    mockFetchLocalConditions,
+    createLocalConditionsService: (options) => {
+      const service = actual.createLocalConditionsService(options);
+      mockFetchLocalConditions.mockImplementation(service.fetchLocalConditions);
+      return { ...service, fetchLocalConditions: mockFetchLocalConditions };
+    },
+  };
+});
+
 const { buildOpenMeteoWeatherApiUrl } = require('../src/utils/weather-data');
 
 const FORECAST_DATE = '2026-07-15';
@@ -232,6 +246,56 @@ describe('/api/safety response payload (mocked upstreams)', () => {
       return [name, Number(duration)];
     }));
     expect(timing.avalancheRelevance).toBeLessThan(timing.airQuality);
+  }, 20000);
+
+  test('GET /api/safety scores a wildfire that arrives after the local-conditions deadline', async () => {
+    const { mockDecide } = require('../src/utils/avalanche-ai-relevance');
+    const { mockFetchLocalConditions } = require('../src/utils/local-conditions-fetch');
+    const fetchLocalConditions = mockFetchLocalConditions.getMockImplementation();
+    let markSnapshot;
+    const snapshotReady = new Promise((resolve) => { markSnapshot = resolve; });
+    let releaseWildfire;
+    const wildfireGate = new Promise((resolve) => { releaseWildfire = resolve; });
+    let releaseRelevance;
+    const relevanceGate = new Promise((resolve) => { releaseRelevance = resolve; });
+    const location = { lat: 47.32, lon: -121.43, selectedDate: FORECAST_DATE };
+
+    mockDecide.mockImplementationOnce(() => relevanceGate);
+    mockFetchLocalConditions.mockImplementationOnce(async (args) => {
+      const snapshot = await fetchLocalConditions({ ...args, waitMs: 30 });
+      markSnapshot(snapshot);
+      return snapshot;
+    });
+    upstreamOverride = async (url) => {
+      if (!url.includes('WFIGS_Interagency_Perimeters_Current')) return null;
+      await wildfireGate;
+      return jsonResponse(200, { features: [{ attributes: {
+        attr_IncidentName: 'Test Wildfire',
+        attr_InitialLatitude: location.lat,
+        attr_InitialLongitude: location.lon,
+        attr_PercentContained: 0,
+      } }] });
+    };
+
+    const responsePromise = Promise.resolve(request(app)
+      .get(`/api/safety?lat=${location.lat}&lon=${location.lon}&date=${FORECAST_DATE}&start=08:00`));
+    try {
+      const snapshot = await Promise.race([snapshotReady, responsePromise.then(() => null)]);
+      expect(snapshot?.wildfire.pending).toBe(true);
+
+      releaseWildfire();
+      const completed = await fetchLocalConditions({ ...location, waitMs: Infinity });
+      expect(completed.wildfire.incidents).toHaveLength(1);
+    } finally {
+      releaseWildfire();
+      releaseRelevance({ relevant: false, reason: 'No avalanche bulletin in this fixture.' });
+      upstreamOverride = null;
+    }
+
+    const res = await responsePromise;
+    expect(res.status).toBe(200);
+    expect(res.body.localConditions.wildfire).toMatchObject({ incidents: [{ name: 'Test Wildfire' }] });
+    expect(res.body.fireRisk).toMatchObject({ level: 4, label: 'Extreme', primaryDriver: 'fire' });
   }, 20000);
 
   test('GET /api/safety with ai=off reports every AI capability off', async () => {

@@ -10,12 +10,15 @@ const deferred = () => {
 };
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-describe('clearing a cache with requests in flight', () => {
-  test('a request started before clearing cannot refill the cache', async () => {
+describe.each([
+  ['clear()', (cache) => cache.clear()],
+  ['delete(key)', (cache) => cache.delete('weather')],
+])('invalidating in-flight cache entries with %s', (_method, invalidate) => {
+  test('a request started before invalidation cannot refill the cache', async () => {
     const cache = createCache({ name: 'clear-pending', ttlMs: 60000 });
     const old = deferred();
     const waiting = cache.getOrFetch('weather', () => old.promise);
-    cache.clear();
+    invalidate(cache);
     old.resolve('old forecast');
 
     await expect(waiting).resolves.toBe('old forecast');
@@ -27,9 +30,10 @@ describe('clearing a cache with requests in flight', () => {
     const old = deferred();
     const fresh = deferred();
     const oldRequest = cache.getOrFetch('weather', () => old.promise).catch(() => null);
-    cache.clear();
+    invalidate(cache);
     const fetchFresh = jest.fn(() => fresh.promise);
     const replacement = cache.getOrFetch('weather', fetchFresh);
+    replacement.catch(() => {});
     old[finish](finish === 'resolve' ? 'old forecast' : new Error('old request failed'));
     await oldRequest;
 
@@ -42,7 +46,7 @@ describe('clearing a cache with requests in flight', () => {
     expect(cache.get('weather').value).toBe('fresh forecast');
   });
 
-  test.each(['foreground', 'background'])('a late %s fetch cannot overwrite a post-clear value', async (mode) => {
+  test.each(['foreground', 'background'])('a late %s fetch cannot overwrite a replacement value', async (mode) => {
     jest.useFakeTimers({ now: 1000, doNotFake: ['setImmediate', 'nextTick'] });
     try {
       const cache = createCache({ name: 'clear-late', ttlMs: 1000, staleTtlMs: 5000 });
@@ -53,15 +57,39 @@ describe('clearing a cache with requests in flight', () => {
       }
       const waiting = cache.getOrFetch('weather', () => old.promise);
       await flush();
-      cache.clear();
-      await cache.getOrFetch('weather', async () => 'fresh forecast');
-      old.resolve('old forecast');
-      await waiting;
-      await flush();
+      invalidate(cache);
+      const fetchFresh = jest.fn(async () => 'fresh forecast');
+      try {
+        const replacement = cache.getOrFetch('weather', fetchFresh);
+        await flush();
+        expect(fetchFresh).toHaveBeenCalledTimes(1);
+        await replacement;
+      } finally {
+        old.resolve('old forecast');
+        await waiting;
+        await flush();
+      }
 
       expect(cache.get('weather').value).toBe('fresh forecast');
     } finally {
       jest.useRealTimers();
     }
   });
+});
+
+test('deleting one key leaves other in-flight keys intact', async () => {
+  const cache = createCache({ name: 'delete-one-key', ttlMs: 60000 });
+  const water = deferred();
+  const fetchWater = jest.fn(() => water.promise);
+  const pendingWater = cache.getOrFetch('water', fetchWater);
+  cache.set('weather', 'old forecast');
+
+  expect(cache.delete('weather')).toBe(true);
+  const joinedWater = cache.getOrFetch('water', fetchWater);
+  water.resolve('water conditions');
+
+  await expect(pendingWater).resolves.toBe('water conditions');
+  await expect(joinedWater).resolves.toBe('water conditions');
+  expect(fetchWater).toHaveBeenCalledTimes(1);
+  expect(cache.has('weather')).toBe(false);
 });

@@ -4,6 +4,7 @@
  * (failures are logged and reported as unavailable).
  */
 
+const tzLookup = require('tz-lookup');
 const { logger } = require('./logger');
 const { createCache, normalizeCoordDateKey } = require('./cache');
 const { toFiniteOrNull } = require('./numbers');
@@ -15,19 +16,15 @@ const {
 } = require('./local-conditions');
 const { createUsgsWaterService } = require('./usgs-water');
 const { createEnvironmentalObservationService } = require('./environmental-observations');
+const { zonedForecastIso } = require('./report-evidence');
 
 // A report waits this long for local conditions. Whatever has not answered by
 // then shows as unavailable while the fetch carries on and fills the cache, so
 // one dead upstream no longer holds the report to that upstream's own timeout.
 const DEFAULT_WAIT_MS = 4000;
+const FETCH_CEILING_MS = 30000;
 const PENDING_NOTE = 'This source had not answered in time; it is loaded for the next report.';
 const DEADLINE = Symbol('deadline');
-
-const yyyymmdd = (dateLike) => {
-  const d = dateLike ? new Date(dateLike) : new Date();
-  if (!Number.isFinite(d.getTime())) return null;
-  return d.toISOString().slice(0, 10).replace(/-/g, '');
-};
 
 const createLocalConditionsService = ({
   fetchWithTimeout,
@@ -177,11 +174,18 @@ const createLocalConditionsService = ({
     }
     if (!nearest || nearest.distanceKm > 40) return { available: false };
 
-    const begin = yyyymmdd(selectedDate) || yyyymmdd(new Date());
+    // Keep the forecast window anchored to midnight at the station, even
+    // though NOAA supplies and accepts the timestamps in UTC.
+    const date = new Date(selectedDate || Date.now());
+    const day = (Number.isFinite(date.getTime()) ? date : new Date()).toISOString().slice(0, 10);
+    const localMidnight = `${day}T00:00`;
+    const stationMidnight = zonedForecastIso(localMidnight, tzLookup(nearest.lat, nearest.lng));
+    const utcMidnight = new Date(stationMidnight ?? `${localMidnight}Z`).toISOString();
+    const begin = utcMidnight.slice(0, 16).replace(/-/g, '').replace('T', ' ');
     const url =
       `https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?product=predictions` +
       `&application=BackcountryConditions&datum=MLLW&interval=hilo&units=english` +
-      `&time_zone=lst_ldt&format=json&begin_date=${begin}&range=48&station=${nearest.id}`;
+      `&time_zone=gmt&format=json&begin_date=${encodeURIComponent(begin)}&range=48&station=${nearest.id}`;
     const res = await fetchWithTimeout(url, fetchOptions, requestTimeoutMs);
     if (!res.ok) throw new Error(`CO-OPS predictions failed ${res.status}`);
     const json = await res.json();
@@ -323,39 +327,51 @@ const createLocalConditionsService = ({
         },
       )));
 
-    // Do not turn a superseded report's aborted provider results into a fresh
-    // all-unavailable cache entry for the next request.
-    if (fetchOptions?.signal?.aborted) {
-      throw fetchOptions.signal.reason || new Error('Local conditions request aborted');
-    }
+    // An expired shared fetch must not enter the cache as a complete reading.
+    fetchOptions.signal.throwIfAborted();
 
     return buildFromSettled(settled);
   };
 
   const fetchLocalConditions = async ({ lat, lon, selectedDate, fetchOptions, waitMs = DEFAULT_WAIT_MS }) => {
+    const signal = fetchOptions?.signal;
+    signal?.throwIfAborted();
     const cacheDate = selectedDate || new Date().toISOString().slice(0, 10);
     const cacheKey = normalizeCoordDateKey(lat, lon, cacheDate);
     const startedAt = Date.now();
     const full = localConditionsCache.getOrFetch(cacheKey, () => {
       const settled = {};
       settledSoFar.set(cacheKey, settled);
-      return fetchLocalConditionsUncached({ lat, lon, selectedDate: cacheDate, fetchOptions, settled })
+      // This work is shared by all reports at this place. Each report can stop
+      // waiting independently while the providers continue to fill the cache.
+      const sharedOptions = { ...fetchOptions, signal: AbortSignal.timeout(FETCH_CEILING_MS) };
+      return fetchLocalConditionsUncached({ lat, lon, selectedDate: cacheDate, fetchOptions: sharedOptions, settled })
         .finally(() => {
           if (settledSoFar.get(cacheKey) === settled) settledSoFar.delete(cacheKey);
         });
     });
-    if (!Number.isFinite(waitMs)) return full;
-
+    const waiting = [full];
     let timer;
-    const deadline = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(DEADLINE), Math.max(0, waitMs));
-      if (typeof timer.unref === 'function') timer.unref();
-    });
+    if (Number.isFinite(waitMs)) {
+      waiting.push(new Promise((resolve) => {
+        timer = setTimeout(() => resolve(DEADLINE), Math.max(0, waitMs));
+        timer.unref();
+      }));
+    }
+    let abort;
+    if (signal) {
+      waiting.push(new Promise((_, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener('abort', abort, { once: true });
+      }));
+    }
     try {
-      const first = await Promise.race([full, deadline]);
+      const first = await Promise.race(waiting);
+      signal?.throwIfAborted();
       if (first !== DEADLINE) return first;
     } finally {
       clearTimeout(timer);
+      if (abort) signal.removeEventListener('abort', abort);
     }
 
     const settled = settledSoFar.get(cacheKey) || {};
@@ -368,7 +384,18 @@ const createLocalConditionsService = ({
     return buildFromSettled(settled);
   };
 
-  return { fetchLocalConditions, fetchStreamflow, fetchSmokeOutlook, fetchTides, fetchClosures };
+  // Other report work can outlast the initial wait. Use the provider results
+  // that have arrived by scoring time without waiting again.
+  const latestLocalConditions = ({ lat, lon, selectedDate }, result) => {
+    if (!sources.some(([name]) => result?.[name]?.pending)) return result;
+    const cacheKey = normalizeCoordDateKey(lat, lon, selectedDate);
+    const cached = localConditionsCache.get(cacheKey);
+    if (cached && !cached.stale) return cached.value;
+    const settled = settledSoFar.get(cacheKey);
+    return settled ? buildFromSettled(settled) : result;
+  };
+
+  return { fetchLocalConditions, latestLocalConditions, fetchStreamflow, fetchSmokeOutlook, fetchTides, fetchClosures };
 };
 
 module.exports = { createLocalConditionsService };

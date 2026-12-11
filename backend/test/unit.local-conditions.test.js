@@ -58,15 +58,16 @@ describe('summarizeTides', () => {
   ];
 
   test('returns next high and low after now', () => {
-    const now = Date.parse('2030-01-01T03:00:00') - 3_600_000; // 1h before first event (local)
+    const now = Date.parse('2030-01-01T02:00:00Z');
     const summary = summarizeTides(predictions, now);
     expect(summary.nextHigh.heightFt).toBe(5.1);
+    expect(summary.nextHigh.timeIso).toBe('2030-01-01T03:00:00.000Z');
     expect(summary.nextLow.heightFt).toBe(0.4);
     expect(summary.direction).toBe('rising');
   });
 
   test('direction is falling when the next event is a low', () => {
-    const now = Date.parse('2030-01-01T05:00:00'); // between first high and the low
+    const now = Date.parse('2030-01-01T05:00:00Z'); // between first high and the low
     const summary = summarizeTides(predictions, now);
     expect(summary.direction).toBe('falling');
     expect(summary.nextLow.heightFt).toBe(0.4);

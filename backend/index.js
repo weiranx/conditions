@@ -197,7 +197,7 @@ const fetchSupplementalEvidence = createSupplementalEvidenceService({ fetchWithT
 const tideStationCache = createCache({ name: 'co-ops-stations', ttlMs: 7 * 24 * 60 * 60 * 1000, staleTtlMs: 30 * 24 * 60 * 60 * 1000, maxEntries: 4 });
 const npsParkCache = createCache({ name: 'nps-parks', ttlMs: 7 * 24 * 60 * 60 * 1000, staleTtlMs: 30 * 24 * 60 * 60 * 1000, maxEntries: 4 });
 const satelliteTileCache = createCache({ name: 'satellite-tiles', ttlMs: 12 * 60 * 60 * 1000, staleTtlMs: 24 * 60 * 60 * 1000, maxEntries: 3000 });
-const { fetchLocalConditions } = createLocalConditionsService({
+const { fetchLocalConditions, latestLocalConditions } = createLocalConditionsService({
   fetchWithTimeout,
   haversineKm,
   requestTimeoutMs: REQUEST_TIMEOUT_MS,
@@ -561,13 +561,14 @@ const safetyHandler = async (req, res) => {
       targetTimeIso: alertTargetTimeIso || airQualityTargetTime,
       fetchOptions,
     }));
+    const localConditionsArgs = {
+      lat: parsedLat,
+      lon: parsedLon,
+      selectedDate: requestedDate || selectedForecastDate,
+      fetchOptions,
+    };
     const localConditionsPromise = prefetchedLocalConditionsPromise
-      || settle('localConditions', fetchLocalConditions({
-        lat: parsedLat,
-        lon: parsedLon,
-        selectedDate: selectedForecastDate,
-        fetchOptions,
-      }));
+      || settle('localConditions', fetchLocalConditions(localConditionsArgs));
 
     // 3. Avalanche Pipeline: Map Layer → Detail APIs → Scraper Fallback
     const avalancheResult = await avalanchePipelinePromise;
@@ -654,13 +655,6 @@ const safetyHandler = async (req, res) => {
       fetched: atmosphericSignals,
     });
 
-    let localConditionsData = null;
-    if (localConditionsResult.status === 'fulfilled') {
-      localConditionsData = localConditionsResult.value || null;
-    } else {
-      logger.warn({ err: localConditionsResult.reason }, 'Local conditions fetch failed');
-    }
-
     terrainConditionData = deriveTerrainCondition(weatherData, snowpackData, rainfallData, {
       solarData,
       selectedStartClock: requestedStartClock,
@@ -668,12 +662,6 @@ const safetyHandler = async (req, res) => {
     });
     trailStatus = terrainConditionData.label;
 
-    fireRiskData = buildFireRiskData({
-      weatherData,
-      alertsData,
-      airQualityData,
-      localConditionsData,
-    });
     heatRiskData = buildHeatRiskData({ weatherData });
 
     const avalancheRelevance = await avalancheRelevancePromise;
@@ -683,6 +671,19 @@ const safetyHandler = async (req, res) => {
       relevanceReason: avalancheRelevance.reason,
       ...(avalancheRelevance.check ? { relevanceCheck: avalancheRelevance.check } : {}),
     };
+
+    let localConditionsData = null;
+    if (localConditionsResult.status === 'fulfilled') {
+      localConditionsData = latestLocalConditions(localConditionsArgs, localConditionsResult.value);
+    } else {
+      logger.warn({ err: localConditionsResult.reason }, 'Local conditions fetch failed');
+    }
+    fireRiskData = buildFireRiskData({
+      weatherData,
+      alertsData,
+      airQualityData,
+      localConditionsData,
+    });
 
     const contingencyData = buildContingencyAssessment({
       weatherData,
